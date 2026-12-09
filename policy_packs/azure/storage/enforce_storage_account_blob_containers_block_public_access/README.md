@@ -9,7 +9,7 @@ Enforcing Azure Storage Account Blob Containers to not allow public access is cr
 
 This [policy pack](https://turbot.com/guardrails/docs/concepts/policy-packs) can help you configure the following settings for storage accounts:
 
-- Enforce block blob public access is set to Enabled
+- Blob public access is set to Disabled
 
 **[Review policy settings →](https://hub.guardrails.turbot.com/policy-packs/azure_storage_enforce_storage_account_blob_containers_block_public_access/settings)**
 
@@ -88,8 +88,8 @@ By default, the policies are set to `Check` in the pack's policy settings. To en
 resource "turbot_policy_setting" "azure_storage_storage_account_blob_public_access" {
   resource = turbot_policy_pack.main.id
   type     = "tmod:@turbot/azure-storage#/policy/types/storageAccountPublicAccess"
-  # value    = "Check: Enabled"
-  value    = "Enforce: Enabled"
+  # value    = "Check: Disabled"
+  value    = "Enforce: Disabled"
 }
 ```
 
