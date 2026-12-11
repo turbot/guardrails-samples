@@ -254,8 +254,10 @@ First time on a workspace: try `--max-controls 50` with a fresh `--state-dir`.
 - **Time series:** `<state-dir>/metrics.csv` gets a row every `--metrics-interval` seconds (default 30) with
   `epoch,time_utc,pid,load,workers_target,workers_ceiling,workers_limit,in_flight,ledger,failed,rate_per_min`.
   A row with an empty `load` means the load command failed on that reading. With more than one load signal there
-  is one more column per extra signal at the end (`load_2`, ...), and `[GOV]` lines show them as `load2=...`. Use a
-  new `--state-dir` when you change the number of signals, so the columns of `metrics.csv` stay the same.
+  is one more column per extra signal at the end (`load_2`, ...), and `[GOV]` lines show them as `load2=...`.
+  To add a signal to a run that is already under way, stop it and start it again with the extra flags and the
+  **same** `--state-dir`: the ledger is kept, so nothing is repeated. `metrics.csv` then has rows with and without
+  the extra column (its header line is the old one), and `--report` reads both.
 - **Summary:** `./run-controls-fast.sh --report <state-dir>` prints the measured window, controls done, average and
   peak rate, min/avg/max of every load reading, minutes spent at each worker count, and how many times the worker count
   went up, down and reversed direction.
