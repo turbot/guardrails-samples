@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""Stub of the `turbot graphql` CLI used by tests/run-tests.sh. Not for real use.
+
+It imitates what the real server was observed to do:
+  * a batch (several runControl aliases in one mutation) runs its controls in order and stops at the first control
+    the server rejects; the CLI then prints only the error text, never the process IDs of the others
+  * "Not Found: Table ... column "id" with value "<id>"" for a control that no longer exists
+  * "Conflict: Process can't be started for control with id <id> ... because it has already started" for a control
+    that has a running process (a process lives STUB_PROC_SECS seconds)
+
+Environment:
+  STUB_DIR          directory for the stub's logs (required): ids.log = controls successfully submitted,
+                    ids.ts = "<epoch> <id>" for the same, mut.log = "<start> <end> <n> ok|fail" per batch call,
+                    calls.log, terminated, single.log, started.log
+  STUB_N            number of controls in the fake workspace (default 400); ids are 1000000 + 0..N-1
+  STUB_LAT          seconds of latency per control in a mutation (default 0.02)
+  STUB_FETCH_LAT    seconds of latency per ID page (default 0.05)
+  STUB_SPLIT        e.g. "aws:120,azure:20,gcp:60": consecutive ID ranges per provider; the controls left over
+                    belong to no provider. A query whose filter names a provider (resourceTypeId:tmod:@turbot/<p>#...)
+                    only sees that provider's range; a query without one sees everything.
+  STUB_FETCH_FAIL   provider whose ID queries fail (always, or the first STUB_FETCH_FAIL_COUNT times)
+  STUB_FETCH_FAIL_COUNT  number of failing queries before the provider recovers (default 0 = never recovers)
+  STUB_FAIL_IDS     comma list: control has a running process until a terminateProcess for it was seen
+  STUB_NOTFOUND_IDS comma list: controls that do not exist
+  STUB_BAD_IDS      comma list: always fail (a batch containing one fails as a whole, nothing runs)
+  STUB_PROC_SECS    how long a process started by the stub keeps the control "already started" (default 0)
+"""
+import json, os, re, sys, time
+
+N = int(os.environ.get("STUB_N", "400"))
+D = os.environ["STUB_DIR"]
+LAT = float(os.environ.get("STUB_LAT", "0.02"))
+FETCH_LAT = float(os.environ.get("STUB_FETCH_LAT", "0.05"))
+FAIL = set(filter(None, os.environ.get("STUB_FAIL_IDS", "").split(",")))
+NOTFOUND = set(filter(None, os.environ.get("STUB_NOTFOUND_IDS", "").split(",")))
+BAD = set(filter(None, os.environ.get("STUB_BAD_IDS", "").split(",")))
+PROC_SECS = float(os.environ.get("STUB_PROC_SECS", "0"))
+FETCH_FAIL = os.environ.get("STUB_FETCH_FAIL", "")
+FETCH_FAIL_COUNT = int(os.environ.get("STUB_FETCH_FAIL_COUNT", "0"))
+BASE = 1000000
+
+RANGES = {}
+pos = 0
+for part in filter(None, os.environ.get("STUB_SPLIT", "").split(",")):
+    name, size = part.split(":")
+    RANGES[name] = (pos, pos + int(size))
+    pos += int(size)
+
+
+def append(name, text):
+    fd = os.open(os.path.join(D, name), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    os.write(fd, text.encode())
+    os.close(fd)
+
+
+def read_lines(name):
+    path = os.path.join(D, name)
+    return open(path).read().split("\n") if os.path.exists(path) else []
+
+
+def unquote(s):
+    s = s.strip()
+    return s[1:-1] if len(s) >= 2 and s[0] == "'" and s[-1] == "'" else s
+
+
+def provider_range(query):
+    m = re.search(r"resourceTypeId:tmod:@turbot/(\w+)#/resource/types/\1", query)
+    if not m:
+        return None, (0, N)
+    return m.group(1), RANGES.get(m.group(1), (0, 0))
+
+
+def terminated():
+    return set(read_lines("terminated"))
+
+
+def running(x):
+    if x in FAIL and x not in terminated():
+        return True
+    if PROC_SECS > 0:
+        now = time.time()
+        for line in read_lines("started.log"):
+            parts = line.split()
+            if len(parts) == 2 and parts[0] == x and now - float(parts[1]) < PROC_SECS:
+                return True
+    return False
+
+
+def start(x):
+    append("ids.log", x + "\n")
+    append("ids.ts", "%.3f %s\n" % (time.time(), x))
+    append("started.log", "%s %.3f\n" % (x, time.time()))
+
+
+def not_found(x):
+    return 'Not Found: Table "stub.controls" column "id" with value "%s"' % x
+
+
+def conflict(x):
+    return ("Conflict: Process can't be started for control with id %s, resource 1 because it has already "
+            "started (redis)." % x)
+
+
+args = sys.argv[1:]
+query = variables = None
+i = 0
+while i < len(args):
+    if args[i] == "--query":
+        query = unquote(args[i + 1]); i += 2
+    elif args[i] == "--variables":
+        variables = unquote(args[i + 1]); i += 2
+    else:
+        i += 1
+
+append("calls.log", "call %s\n" % ("mut" if variables else "qry"))
+
+if "GetControlsTotal" in query:
+    prov, (lo, hi) = provider_range(query)
+    print(json.dumps({"controls": {"metadata": {"stats": {"total": hi - lo}}}}))
+
+elif "GetControlIds" in query or "GetControls " in query or "query GetControls" in query:
+    time.sleep(FETCH_LAT)
+    prov, (lo, hi) = provider_range(query)
+    if prov and prov == FETCH_FAIL:
+        failed = len([l for l in read_lines("fetchfail.count") if l])
+        if FETCH_FAIL_COUNT == 0 or failed < FETCH_FAIL_COUNT:
+            append("fetchfail.count", "x\n")
+            print("Error: stub fetch failure for provider %s" % prov)
+            sys.exit(0)
+    limit = int(re.search(r"limit:(\d+)", query).group(1))
+    m = re.search(r'paging:("[^"]*"|null)', query)
+    tok = json.loads(m.group(1)) if m else None
+    off = int(tok[1:]) if tok else 0
+    ids = list(range(lo + off, min(lo + off + limit, hi)))
+    nxt = ("o%d" % (off + limit)) if lo + off + limit < hi else None
+    if "GetControlIds" in query:
+        items = [{"turbot": {"id": str(BASE + k)}} for k in ids]
+    else:
+        items = [{"state": "active", "reason": "r", "type": {"title": "T"},
+                  "resource": {"trunk": {"title": "R"}}, "turbot": {"id": str(BASE + k)}} for k in ids]
+    print(json.dumps({"controls": {"paging": {"next": nxt}, "items": items}}))
+
+elif "TerminateProcess" in query:
+    v = json.loads(variables)
+    append("terminated", v["input"]["controlId"] + "\n")
+    print(json.dumps({"terminateProcess": {"turbot": {"id": "t1"}}}))
+
+elif "mutation RunControls(" in query:
+    v = json.loads(variables)
+    ids = [v["input%d" % k]["id"] for k in range(len(v))]
+    t0 = time.time()
+    time.sleep(LAT * len(ids))
+    err = None
+    if any(x in BAD for x in ids):
+        err = "Error: boom for this batch"
+    else:
+        ran = []
+        for x in ids:
+            if x in NOTFOUND:
+                err = not_found(x)
+                break
+            if running(x):
+                err = conflict(x)
+                break
+            start(x)
+            ran.append(x)
+    t1 = time.time()
+    if err:
+        append("mut.log", "%.3f %.3f %d fail\n" % (t0, t1, len(ids)))
+        print(err)
+    else:
+        append("mut.log", "%.3f %.3f %d ok\n" % (t0, t1, len(ids)))
+        print(json.dumps({"run%d" % k: {"turbot": {"id": "p" + x}} for k, x in enumerate(ids)}))
+
+elif "mutation RunControl(" in query:
+    v = json.loads(variables)
+    x = v["input"]["id"]
+    time.sleep(LAT)
+    if x in NOTFOUND:
+        print(not_found(x))
+    elif x in BAD:
+        print("Error: boom for control %s" % x)
+    elif running(x):
+        print(conflict(x))
+    else:
+        start(x)
+        append("single.log", x + "\n")
+        print(json.dumps({"runControl": {"turbot": {"id": "p" + x}}}))
+else:
+    print("Error: stub does not understand query: %s" % query[:80])
