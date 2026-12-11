@@ -481,14 +481,116 @@ function t_providers_with_governor {
     if (( RESUMED > 0 )); then ok "providers+governor: resumes when load drops"; else bad "providers+governor: no resume" "starts ${RESUMED}"; fi
 }
 
+# Two load signals (e.g. DB CPU and cache memory): signal 1 has high 80 / low 60, signal 2 has high 70 / low 40
+function two_signal_run {  # extra args...
+    /bin/bash "${SCRIPT}" --filter 'state:active' --dry-run false --state-dir "${ST}" --workers 4 --batch-size 5 \
+        --sleep-time 0 --fetch-sleep 0 --load-cmd "${LOADCMD}" --load-high 80 --load-low 60 \
+        --load-cmd "${LOADCMD} 2" --load-high 70 --load-low 40 \
+        --load-interval 1 --hold 1 --metrics-interval 1 "$@" > "${STUB_DIR}/out.log" 2>&1 &
+    PID=$!
+}
+
+function t_two_signals_cut_pause_resume {
+    newcase two 100000
+    echo 50 > "${STUB_DIR}/load"; echo ok > "${STUB_DIR}/mode"; echo 30 > "${STUB_DIR}/load2"; echo ok > "${STUB_DIR}/mode2"
+    two_signal_run --start-workers 1
+    sleep 12
+    local T1; T1=$(now)
+    echo 75 > "${STUB_DIR}/load2"; sleep 10          # only signal 2 is high; signal 1 stays low
+    local T2; T2=$(now)
+    echo 30 > "${STUB_DIR}/load2"; sleep 9
+    local T3; T3=$(now)
+    kill -TERM ${PID}; wait ${PID}
+    sleep 1
+    local PEAK; PEAK=$(maxconc 0 "${T1}")
+    if (( PEAK >= 3 )); then ok "two signals: ramps up while both are low (peak ${PEAK})"; else bad "two signals: no ramp" "peak ${PEAK}"; fi
+    has "two signals: both readings are logged with their own thresholds" "${STUB_DIR}/out.log" "\[GOV\] load=50 \(high 80, low 60\) load2=30 \(high 70, low 40\) workers"
+    has "two signals: signal 2 alone cuts (load low, load2 high)" "${STUB_DIR}/out.log" "load=50 \(high 80, low 60\) load2=75 \(high 70, low 40\) workers 4 -> 2"
+    has "two signals: signal 2 alone cuts to a pause" "${STUB_DIR}/out.log" "load2=75 \(high 70, low 40\) workers 1 -> 0"
+    eq "two signals: no batch starts while paused" "$(starts_between "$(python3 -c "print(${T1}+6)")" "${T2}")" "0"
+    local RESUMED; RESUMED=$(starts_between "$(python3 -c "print(${T2}+4)")" "${T3}")
+    if (( RESUMED > 0 )); then ok "two signals: resumes when signal 2 drops"; else bad "two signals: no resume" "starts ${RESUMED}"; fi
+    eq "two signals: metrics rows have 12 columns" "$(awk -F, '{print NF}' "${ST}/metrics.csv" | sort -u | tr '\n' ' ')" "12 "
+    has "two signals: metrics header names the second signal" "${ST}/metrics.csv" "^epoch,.*rate_per_min,load_2$"
+    /bin/bash "${SCRIPT}" --report "${ST}" > "${STUB_DIR}/report.log" 2>&1
+    has "two signals: report shows the first signal" "${STUB_DIR}/report.log" "Load reading:    min 50, avg 50.0, max 50"
+    has "two signals: report shows the second signal" "${STUB_DIR}/report.log" "Load reading 2:  min 30, avg [0-9.]+, max 75"
+    eq "two signals: nothing left running" "$(leftover)" "0"
+}
+
+function t_two_signals_between_and_first_high {
+    # (a) signal 2 between its thresholds (40 <= 55 < 70): never adds a worker, never cuts
+    newcase twoB 100000
+    echo 50 > "${STUB_DIR}/load"; echo ok > "${STUB_DIR}/mode"; echo 55 > "${STUB_DIR}/load2"; echo ok > "${STUB_DIR}/mode2"
+    two_signal_run --start-workers 2; sleep 9
+    kill -TERM ${PID}; wait ${PID}
+    hasnt "two signals: one signal between its thresholds blocks adding workers" "${STUB_DIR}/out.log" "workers 2 -> 3"
+    hasnt "two signals: one signal between its thresholds does not cut" "${STUB_DIR}/out.log" "workers 2 -> 1"
+    # (b) signal 1 high while signal 2 is low: cuts as before
+    newcase twoC 100000
+    echo 90 > "${STUB_DIR}/load"; echo ok > "${STUB_DIR}/mode"; echo 30 > "${STUB_DIR}/load2"; echo ok > "${STUB_DIR}/mode2"
+    two_signal_run --start-workers 2; sleep 5
+    kill -TERM ${PID}; wait ${PID}
+    eq "two signals: signal 1 high from the start, nothing submitted" "$(lines "${STUB_DIR}/ids.log")" "0"
+}
+
+function t_two_signals_failures {
+    # (a) signal 2 unreadable while signal 1 is low: no worker is added, repeated failures fall back to 1 worker
+    newcase twoD 100000
+    echo 50 > "${STUB_DIR}/load"; echo ok > "${STUB_DIR}/mode"; echo 30 > "${STUB_DIR}/load2"; echo ok > "${STUB_DIR}/mode2"
+    two_signal_run --start-workers 3; sleep 5; echo fail > "${STUB_DIR}/mode2"
+    local N0; N0=$(grep -c . "${STUB_DIR}/out.log"); sleep 9
+    local T; T=$(now); sleep 4
+    kill -TERM ${PID}; wait ${PID}
+    has "two signals: the unreadable signal is named" "${STUB_DIR}/out.log" "load signal unavailable .*load2: rc=1 .*access denied"
+    eq "two signals: no worker added while a signal is unreadable" "$(tail -n +$((N0 + 1)) "${STUB_DIR}/out.log" | grep -cE 'workers 3 -> 4|workers 1 -> 2')" "0"
+    has "two signals: unreadable signal falls back to 1 worker" "${STUB_DIR}/out.log" "falling back to 1 worker"
+    eq "two signals: 1 concurrent batch after the fallback" "$(maxconc "${T}" 0)" "1"
+    eq "two signals: metrics show the empty reading" "$(awk -F, 'NR > 1 && $4 != "" && $12 == ""' "${ST}/metrics.csv" | wc -l | tr -d ' ' | sed 's/^[1-9][0-9]*$/some/')" "some"
+    # (b) signal 2 unreadable AND signal 1 high: the high signal still cuts
+    newcase twoE 100000
+    echo 50 > "${STUB_DIR}/load"; echo ok > "${STUB_DIR}/mode"; echo 30 > "${STUB_DIR}/load2"; echo ok > "${STUB_DIR}/mode2"
+    two_signal_run --start-workers 4; sleep 4
+    echo fail > "${STUB_DIR}/mode2"; echo 90 > "${STUB_DIR}/load"; sleep 8
+    local T2; T2=$(now); sleep 4
+    kill -TERM ${PID}; wait ${PID}
+    has "two signals: a high signal cuts even when the other is unreadable" "${STUB_DIR}/out.log" "load=90 \(high 80, low 60\) load2=unavailable workers [0-9] -> 0"
+    eq "two signals: paused, nothing starts" "$(starts_between "${T2}" "$(now)")" "0"
+    hasnt "two signals: no fallback to 1 worker while a signal is high" "${STUB_DIR}/out.log" "falling back"
+}
+
+function t_two_signals_thresholds_and_arguments {
+    newcase twoF 100000
+    echo 50 > "${STUB_DIR}/load"; echo ok > "${STUB_DIR}/mode"; echo 55 > "${STUB_DIR}/load2"; echo ok > "${STUB_DIR}/mode2"
+    two_signal_run --start-workers 3
+    sleep 4
+    eq "two signals: threshold files of signal 2 are written" "$(cat "${ST}/load_high_2") $(cat "${ST}/load_low_2")" "70 40"
+    echo 50 > "${ST}/load_high_2"; sleep 4          # 55 >= 50: signal 2 is now high
+    has "two signals: lowering load_high_2 cuts workers" "${STUB_DIR}/out.log" "load2=55 \(high 50, low 40\) workers 3 -> 1"
+    echo abc > "${ST}/load_high_2"; sleep 3
+    local G; G=$(grep '\[GOV\] load=' "${STUB_DIR}/out.log" | tail -1)
+    if [[ ${G} == *"load2=55 (high 70, low 40)"* ]]; then ok "two signals: a non numeric load_high_2 falls back to the flag"; else bad "two signals: garbage threshold" "${G}"; fi
+    kill -TERM ${PID}; wait ${PID}
+    # arguments: every --load-cmd needs its own pair of thresholds
+    /bin/bash "${SCRIPT}" --filter x --dry-run false --state-dir "${ST}x" --load-cmd true --load-high 80 --load-low 60 --load-cmd true --load-high 70 > "${STUB_DIR}/a1.log" 2>&1
+    eq "arguments: second --load-cmd without --load-low rejected" "$?" "2"
+    /bin/bash "${SCRIPT}" --filter x --dry-run false --state-dir "${ST}x" --load-cmd true --load-high 80 --load-low 60 --load-high 70 --load-low 40 > "${STUB_DIR}/a2.log" 2>&1
+    eq "arguments: thresholds without a --load-cmd rejected" "$?" "2"
+    /bin/bash "${SCRIPT}" --filter x --dry-run false --state-dir "${ST}x" --load-cmd true --load-high 80 --load-low 60 --load-cmd true --load-high 40 --load-low 70 > "${STUB_DIR}/a3.log" 2>&1
+    eq "arguments: signal 2 with low >= high rejected" "$?" "2"
+    has "arguments: the message names the signal" "${STUB_DIR}/a3.log" "signal 2"
+    [[ -d "${ST}x" ]] && bad "arguments: no state dir is created for a rejected command" "exists" || ok "arguments: no state dir is created for a rejected command"
+}
+
 # ---- runner -----------------------------------------------------------------------------------------------
 
 cat > "${WORK}/loadcmd.sh" <<'EOF'
 #!/bin/bash
 # load signal for the governor tests: behaviour is picked by $STUB_DIR/mode, the number comes from $STUB_DIR/load
-case "$(cat "${STUB_DIR}/mode")" in
-  ok)      cat "${STUB_DIR}/load" ;;
-  noisy)   echo "warning: some deprecation notice" >&2; cat "${STUB_DIR}/load" ;;
+# (with an argument N, e.g. "2", the files are mode2 and load2: a second, independent signal)
+case "$(cat "${STUB_DIR}/mode$1")" in
+  ok)      cat "${STUB_DIR}/load$1" ;;
+  noisy)   echo "warning: some deprecation notice" >&2; cat "${STUB_DIR}/load$1" ;;
   garbage) echo "N/A" ;;
   fail)    echo "boom: access denied" >&2; exit 1 ;;
 esac

@@ -9,7 +9,8 @@
 #       - edit "<state-dir>/workers" (the ceiling), or
 #       - let --load-cmd drive it: the script samples a load number (e.g. DB CPU), halves the active
 #         workers when it is >= --load-high (down to 0 = paused) and adds one worker at a time once it has
-#         stayed below --load-low for a while.
+#         stayed below --load-low for a while. --load-cmd/--load-high/--load-low can be repeated for more
+#         signals (e.g. DB CPU and cache memory): any signal that is high cuts, all must be low to add.
 #   * A ledger (<state-dir>/ledger) records every control ID the moment it gets a process ID. A restart,
 #     a kill, or a second pass skips anything in the ledger. The ledger can be seeded from the log of an
 #     older run (--seed-ledger-from-log), so the old script can be replaced without repeating work.
@@ -52,6 +53,9 @@ function displayHelp {
     echo "  --load-cmd: command that prints one number (e.g. DB CPU %) as its last output line"
     echo "  --load-high: at or above this the active workers are halved (and 0 = paused)"
     echo "  --load-low: below this for 3 samples in a row one worker is added back"
+    echo "  Repeat the three flags for more signals (e.g. DB CPU and cache memory): the first --load-high and --load-low"
+    echo "  belong to the first --load-cmd, the second ones to the second, and so on. Workers are halved when ANY"
+    echo "  signal is at or above its high, and added only when ALL signals are below their low."
     echo "  --start-workers: workers allowed at first, at least 1 (1)"
     echo "  --load-interval: seconds between samples (60)"
     echo "  --hold: seconds to wait after a change before changing again (180)"
@@ -742,37 +746,72 @@ function governor {
     local ERRORS=0
     local SEEN_VALID=false
     local OUT ERR RC VALUE NOW CEILING NEW HELD HELD_CUT HIGH LOW FILE_HIGH FILE_LOW
+    local SIGNALS=${#LOAD_CMDS[@]}
+    local S SUFFIX LABEL ANY_BAD ANY_HIGH ALL_LOW READINGS PROBLEMS
 
     writeAtomic "${STATE_DIR}/target" 0
 
     while ! stopped
     do
-        # The number is read from stdout only; anything on stderr (e.g. a CLI warning) is just logged on errors
-        OUT=$(bash -c "${LOAD_CMD}" 2> "${STATE_DIR}/load.err" < /dev/null)
-        RC=$?
-        ERR=$(head -c 200 "${STATE_DIR}/load.err" 2> /dev/null | tr '\n' ' ')
-        VALUE=$(echo "${OUT}" | tail -n 1)
-        VALUE=${VALUE//[[:space:]]/}
-        if (( RC == 0 )) && [[ ${VALUE} =~ ^[0-9]+(\.[0-9]+)?$ ]]
-        then
-            writeAtomic "${STATE_DIR}/load" "${VALUE}"
-        else
-            writeAtomic "${STATE_DIR}/load" ""
-        fi
+        # Every signal is sampled. Signal 1 uses the files load, load_high and load_low; signal N (2, 3, ...) uses
+        # load_N, load_high_N and load_low_N. ANY signal at or above its high cuts; ALL must be below their low to add.
+        ANY_BAD=false
+        ANY_HIGH=false
+        ALL_LOW=true
+        READINGS=""
+        PROBLEMS=""
+        for (( S=0; S<SIGNALS; S++ ))
+        do
+            SUFFIX=""
+            LABEL="load"
+            if (( S > 0 ))
+            then
+                SUFFIX="_$((S + 1))"
+                LABEL="load$((S + 1))"
+            fi
 
-        # The thresholds can be changed while running: <state-dir>/load_high and load_low (a missing, non numeric or
-        # inconsistent file falls back to the --load-high / --load-low values)
-        HIGH=${LOAD_HIGH}
-        LOW=${LOAD_LOW}
-        FILE_HIGH=$(cat "${STATE_DIR}/load_high" 2> /dev/null)
-        FILE_LOW=$(cat "${STATE_DIR}/load_low" 2> /dev/null)
-        [[ ${FILE_HIGH} =~ ^[0-9]+(\.[0-9]+)?$ ]] && HIGH=${FILE_HIGH}
-        [[ ${FILE_LOW} =~ ^[0-9]+(\.[0-9]+)?$ ]] && LOW=${FILE_LOW}
-        if ! awk -v l="${LOW}" -v h="${HIGH}" 'BEGIN { exit !(l < h) }'
-        then
-            HIGH=${LOAD_HIGH}
-            LOW=${LOAD_LOW}
-        fi
+            # The number is read from stdout only; anything on stderr (e.g. a CLI warning) is just logged on errors
+            OUT=$(bash -c "${LOAD_CMDS[${S}]}" 2> "${STATE_DIR}/load.err" < /dev/null)
+            RC=$?
+            ERR=$(head -c 200 "${STATE_DIR}/load.err" 2> /dev/null | tr '\n' ' ')
+            VALUE=$(echo "${OUT}" | tail -n 1)
+            VALUE=${VALUE//[[:space:]]/}
+
+            # The thresholds can be changed while running: <state-dir>/load_high and load_low (a missing, non numeric
+            # or inconsistent file falls back to the --load-high / --load-low values)
+            HIGH=${LOAD_HIGHS[${S}]}
+            LOW=${LOAD_LOWS[${S}]}
+            FILE_HIGH=$(cat "${STATE_DIR}/load_high${SUFFIX}" 2> /dev/null)
+            FILE_LOW=$(cat "${STATE_DIR}/load_low${SUFFIX}" 2> /dev/null)
+            [[ ${FILE_HIGH} =~ ^[0-9]+(\.[0-9]+)?$ ]] && HIGH=${FILE_HIGH}
+            [[ ${FILE_LOW} =~ ^[0-9]+(\.[0-9]+)?$ ]] && LOW=${FILE_LOW}
+            if ! awk -v l="${LOW}" -v h="${HIGH}" 'BEGIN { exit !(l < h) }'
+            then
+                HIGH=${LOAD_HIGHS[${S}]}
+                LOW=${LOAD_LOWS[${S}]}
+            fi
+
+            if (( RC == 0 )) && [[ ${VALUE} =~ ^[0-9]+(\.[0-9]+)?$ ]]
+            then
+                writeAtomic "${STATE_DIR}/load${SUFFIX}" "${VALUE}"
+                READINGS="${READINGS}${LABEL}=${VALUE} (high ${HIGH}, low ${LOW}) "
+                if awk -v v="${VALUE}" -v t="${HIGH}" 'BEGIN { exit !(v >= t) }'
+                then
+                    ANY_HIGH=true
+                    ALL_LOW=false
+                elif ! awk -v v="${VALUE}" -v t="${LOW}" 'BEGIN { exit !(v < t) }'
+                then
+                    ALL_LOW=false
+                fi
+            else
+                writeAtomic "${STATE_DIR}/load${SUFFIX}" ""
+                ANY_BAD=true
+                ALL_LOW=false
+                READINGS="${READINGS}${LABEL}=unavailable "
+                if (( SIGNALS > 1 )); then PROBLEMS="${PROBLEMS}${LABEL}: "; fi
+                PROBLEMS="${PROBLEMS}rc=${RC} out='${OUT:0:100}' err='${ERR}' "
+            fi
+        done
 
         CEILING=$(cat "${STATE_DIR}/workers" 2> /dev/null)
         [[ ${CEILING} =~ ^[0-9]+$ ]] || CEILING=${WORKERS}
@@ -781,14 +820,15 @@ function governor {
             CURRENT=${CEILING}
         fi
 
-        if (( RC != 0 )) || ! [[ ${VALUE} =~ ^[0-9]+(\.[0-9]+)?$ ]]
+        if [[ ${ANY_BAD} == true ]] && [[ ${ANY_HIGH} == false ]]
         then
-            # Never raise the worker count on a bad reading. After repeated failures: more than one worker is cut
+            # Never raise the worker count on a bad reading (with several signals: when any of them is unreadable and
+            # none of the others is high; a signal that IS high still cuts, see below). After repeated failures: more than one worker is cut
             # to one, and a run that never got a valid reading starts on one worker. A run that was paused by a
             # high reading stays paused.
             ERRORS=$((ERRORS + 1))
             CLEAR=0
-            echo "[GOV] load signal unavailable (${ERRORS} in a row), keeping ${CURRENT} workers: rc=${RC} out='${OUT:0:100}' err='${ERR}'"
+            echo "[GOV] load signal unavailable (${ERRORS} in a row), keeping ${CURRENT} workers: ${PROBLEMS% }"
             if (( ERRORS >= 5 )) && (( CEILING >= 1 ))
             then
                 if (( CURRENT > 1 )) || { (( CURRENT == 0 )) && [[ ${SEEN_VALID} == false ]]; }
@@ -805,8 +845,11 @@ function governor {
             continue
         fi
 
-        ERRORS=0
-        SEEN_VALID=true
+        if [[ ${ANY_BAD} == false ]]
+        then
+            ERRORS=0
+            SEEN_VALID=true
+        fi
         NOW=$(date +%s)
         # Raising workers waits for the hold after ANY change. Cutting waits only after a previous CUT (the
         # load metric lags, so a second cut would act on stale data); a spike right after a ramp-up is cut at once.
@@ -822,14 +865,14 @@ function governor {
         fi
         NEW=${CURRENT}
 
-        if awk -v v="${VALUE}" -v t="${HIGH}" 'BEGIN { exit !(v >= t) }'
+        if [[ ${ANY_HIGH} == true ]]
         then
             CLEAR=0
             if [[ ${HELD_CUT} == false ]]
             then
                 NEW=$(( CURRENT / 2 ))
             fi
-        elif awk -v v="${VALUE}" -v t="${LOW}" 'BEGIN { exit !(v < t) }'
+        elif [[ ${ALL_LOW} == true ]]
         then
             CLEAR=$((CLEAR + 1))
             if [[ ${INITIAL} == true ]]
@@ -865,7 +908,7 @@ function governor {
 
         local NOTE=""
         if (( NEW == CURRENT )) && { [[ ${HELD} == true ]] || [[ ${HELD_CUT} == true ]]; }; then NOTE=" (holding after a recent change)"; fi
-        echo "[GOV] load=${VALUE} (high ${HIGH}, low ${LOW}) workers ${CURRENT} -> ${NEW}${NOTE}"
+        echo "[GOV] ${READINGS}workers ${CURRENT} -> ${NEW}${NOTE}"
 
         CURRENT=${NEW}
         writeAtomic "${STATE_DIR}/target" "${CURRENT}"
@@ -892,7 +935,8 @@ function prunePids {
 
 # Appends one row to metrics.csv at most every --metrics-interval seconds (pass "force" to always write)
 function emitMetrics {
-    local NOW DONE FAILED LOAD TARGET CEILING DT RATE
+    local NOW DONE FAILED LOAD TARGET CEILING DT RATE S
+    local EXTRA=""
     NOW=$(date +%s)
     if [[ $1 != "force" ]] && (( NOW - LAST_METRIC < METRICS_INTERVAL ))
     then
@@ -908,8 +952,13 @@ function emitMetrics {
     DT=$(( NOW - PREV_METRIC_TS ))
     if (( DT < 1 )); then DT=1; fi
     RATE=$(( (DONE - PREV_LEDGER) * 60 / DT ))
+    # one more column per extra load signal (load_2, load_3, ...), after the 11 fixed ones
+    for (( S=2; S<=${#LOAD_CMDS[@]}; S++ ))
+    do
+        EXTRA="${EXTRA},$(cat "${STATE_DIR}/load_${S}" 2> /dev/null)"
+    done
 
-    echo "${NOW},$(date -u +%Y-%m-%dT%H:%M:%SZ),${MAIN_PID},${LOAD},${TARGET},${CEILING},$(effectiveLimit),${#PIDS[@]},${DONE},${FAILED},${RATE}" >> "${METRICS_FILE}"
+    echo "${NOW},$(date -u +%Y-%m-%dT%H:%M:%SZ),${MAIN_PID},${LOAD},${TARGET},${CEILING},$(effectiveLimit),${#PIDS[@]},${DONE},${FAILED},${RATE}${EXTRA}" >> "${METRICS_FILE}"
 
     LAST_METRIC=${NOW}
     PREV_METRIC_TS=${NOW}
@@ -943,6 +992,14 @@ function reportMetrics {
                 if (lc == 1 || load + 0 < lmin + 0) lmin = load
                 if (lc == 1 || load + 0 > lmax + 0) lmax = load
             }
+            for (c = 12; c <= NF; c++) {
+                if (c > maxcol) maxcol = c
+                if ($c != "") {
+                    xs[c] += $c; xc[c]++
+                    if (xc[c] == 1 || $c + 0 < xmin[c] + 0) xmin[c] = $c
+                    if (xc[c] == 1 || $c + 0 > xmax[c] + 0) xmax[c] = $c
+                }
+            }
             if (limit > maxlimit) maxlimit = limit
             ppid = pid; pt = t; plimit = limit; pled = led; last = $2; led1 = led
         }
@@ -953,6 +1010,8 @@ function reportMetrics {
             if (span > 0) printf "[REPORT] Rate:            avg %.2f/s (%.0f/min), peak interval %.2f/s\n", done / span, done * 60 / span, rmax / 60
             if (lc > 0) printf "[REPORT] Load reading:    min %s, avg %.1f, max %s  (%d readings)\n", lmin, ls / lc, lmax, lc
             else printf "[REPORT] Load reading:    none (run without --load-cmd)\n"
+            for (c = 12; c <= maxcol; c++)
+                if (xc[c] > 0) printf "[REPORT] Load reading %d:  min %s, avg %.1f, max %s  (%d readings)\n", c - 10, xmin[c], xs[c] / xc[c], xmax[c], xc[c]
             line = "[REPORT] Time at workers: "
             for (k = 0; k <= maxlimit; k++) line = line sprintf("%d=%.1fmin  ", k, at[k] / 60)
             print line
@@ -1121,6 +1180,9 @@ function main {
     LOAD_CMD=""
     LOAD_HIGH=""
     LOAD_LOW=""
+    LOAD_CMDS=()
+    LOAD_HIGHS=()
+    LOAD_LOWS=()
     START_WORKERS=1
     LOAD_INTERVAL=60
     HOLD_SECONDS=180
@@ -1150,9 +1212,9 @@ function main {
             --fetch-sleep)       requireValue "$1" "$2"; requireInt "$1" "$2" 0; FETCH_SLEEP=$2; shift 2 ;;
             --max-controls)      requireValue "$1" "$2"; requireInt "$1" "$2" 1; MAX_CONTROLS=$2; shift 2 ;;
             --state-dir)         requireValue "$1" "$2"; STATE_DIR=$2; shift 2 ;;
-            --load-cmd)          requireValue "$1" "$2"; LOAD_CMD=$2; shift 2 ;;
-            --load-high)         requireValue "$1" "$2"; requireNumber "$1" "$2"; LOAD_HIGH=$2; shift 2 ;;
-            --load-low)          requireValue "$1" "$2"; requireNumber "$1" "$2"; LOAD_LOW=$2; shift 2 ;;
+            --load-cmd)          requireValue "$1" "$2"; LOAD_CMDS+=("$2"); shift 2 ;;
+            --load-high)         requireValue "$1" "$2"; requireNumber "$1" "$2"; LOAD_HIGHS+=("$2"); shift 2 ;;
+            --load-low)          requireValue "$1" "$2"; requireNumber "$1" "$2"; LOAD_LOWS+=("$2"); shift 2 ;;
             --start-workers)     requireValue "$1" "$2"; requireInt "$1" "$2" 1; START_WORKERS=$2; shift 2 ;;
             --load-interval)     requireValue "$1" "$2"; requireInt "$1" "$2" 1; LOAD_INTERVAL=$2; shift 2 ;;
             --hold)              requireValue "$1" "$2"; requireInt "$1" "$2" 0; HOLD_SECONDS=$2; shift 2 ;;
@@ -1207,16 +1269,27 @@ function main {
         exit 2
     fi
 
-    if [[ -n ${LOAD_CMD} ]] && { [[ -z ${LOAD_HIGH} ]] || [[ -z ${LOAD_LOW} ]]; }
+    # Signal 1 is the first --load-cmd with the first --load-high and --load-low, signal 2 the second ones, ...
+    if (( ${#LOAD_CMDS[@]} != ${#LOAD_HIGHS[@]} )) || (( ${#LOAD_CMDS[@]} != ${#LOAD_LOWS[@]} ))
     then
-        echo '[ERROR] --load-cmd needs both --load-high and --load-low (there are no default thresholds)' >&2
+        echo "[ERROR] Every --load-cmd needs its own --load-high and --load-low (there are no default thresholds): got ${#LOAD_CMDS[@]} --load-cmd, ${#LOAD_HIGHS[@]} --load-high, ${#LOAD_LOWS[@]} --load-low" >&2
         exit 2
     fi
 
-    if [[ -n ${LOAD_CMD} ]] && ! awk -v l="${LOAD_LOW}" -v h="${LOAD_HIGH}" 'BEGIN { exit !(l < h) }'
+    local S
+    for (( S=0; S<${#LOAD_CMDS[@]}; S++ ))
+    do
+        if ! awk -v l="${LOAD_LOWS[${S}]}" -v h="${LOAD_HIGHS[${S}]}" 'BEGIN { exit !(l < h) }'
+        then
+            echo "[ERROR] --load-low must be lower than --load-high (signal $((S + 1)): low ${LOAD_LOWS[${S}]}, high ${LOAD_HIGHS[${S}]})" >&2
+            exit 2
+        fi
+    done
+    if (( ${#LOAD_CMDS[@]} > 0 ))
     then
-        echo '[ERROR] --load-low must be lower than --load-high' >&2
-        exit 2
+        LOAD_CMD=${LOAD_CMDS[0]}
+        LOAD_HIGH=${LOAD_HIGHS[0]}
+        LOAD_LOW=${LOAD_LOWS[0]}
     fi
 
     if [[ -n ${PROVIDER_LIST} ]]
@@ -1366,11 +1439,16 @@ function main {
     METRICS_FILE="${STATE_DIR}/metrics.csv"
     if [[ ! -s ${METRICS_FILE} ]]
     then
-        echo "epoch,time_utc,pid,load,workers_target,workers_ceiling,workers_limit,in_flight,ledger,failed,rate_per_min" > "${METRICS_FILE}"
+        local HEADER="epoch,time_utc,pid,load,workers_target,workers_ceiling,workers_limit,in_flight,ledger,failed,rate_per_min"
+        for (( S=2; S<=${#LOAD_CMDS[@]}; S++ ))
+        do
+            HEADER="${HEADER},load_${S}"
+        done
+        echo "${HEADER}" > "${METRICS_FILE}"
     fi
     PREV_LEDGER=${LEDGER_AT_START}
     PREV_METRIC_TS=$(date +%s)
-    rm -f "${STATE_DIR}/load"
+    rm -f "${STATE_DIR}/load" "${STATE_DIR}"/load_[0-9]*
 
     echo "[INFO] Filter matches ${TOTAL_CONTROLS} controls; ${LEDGER_AT_START} are already in the ledger and will be skipped"
     echo "[INFO] State dir: ${STATE_DIR}   (pid ${MAIN_PID})"
@@ -1386,6 +1464,17 @@ function main {
         writeAtomic "${STATE_DIR}/load_high" "${LOAD_HIGH}"
         writeAtomic "${STATE_DIR}/load_low" "${LOAD_LOW}"
         echo "[INFO] Change the thresholds while running with:  echo <n> > ${STATE_DIR}/load_high   (and load_low)"
+        rm -f "${STATE_DIR}"/load_high_[0-9]* "${STATE_DIR}"/load_low_[0-9]*
+        for (( S=2; S<=${#LOAD_CMDS[@]}; S++ ))
+        do
+            echo "[INFO] Load signal ${S}: halve workers at >= ${LOAD_HIGHS[$((S - 1))]}, below ${LOAD_LOWS[$((S - 1))]} counts as low (files load_high_${S} and load_low_${S})"
+            writeAtomic "${STATE_DIR}/load_high_${S}" "${LOAD_HIGHS[$((S - 1))]}"
+            writeAtomic "${STATE_DIR}/load_low_${S}" "${LOAD_LOWS[$((S - 1))]}"
+        done
+        if (( ${#LOAD_CMDS[@]} > 1 ))
+        then
+            echo "[INFO] ${#LOAD_CMDS[@]} load signals: workers are halved when ANY is at or above its high and added only when ALL are below their low"
+        fi
         governor < /dev/null &
         GOV_PID=$!
     fi

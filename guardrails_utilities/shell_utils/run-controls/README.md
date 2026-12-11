@@ -161,6 +161,13 @@ What it adds:
   failed reading. There are **no default thresholds**: choose them from your own baseline. The thresholds can be
   changed while it runs, like the workers: `echo 90 > <state-dir>/load_high`, `echo 80 > <state-dir>/load_low`
   (a missing, non numeric or inconsistent file means the `--load-high` / `--load-low` values apply).
+- **More than one load signal.** Re-running controls loads more than the database: the workspace cache
+  (ElastiCache) fills up as well. Repeat `--load-cmd`, `--load-high` and `--load-low` once per signal; the first
+  thresholds belong to the first command, the second ones to the second, and so on. Workers are halved when **any**
+  signal is at or above its high, and one is added only when **all** signals are below their low. An unreadable
+  signal never lets workers be added, and a signal that is high still cuts when another one is unreadable. The
+  thresholds of signal 2 are in `<state-dir>/load_high_2` and `load_low_2` (signal 3: `_3`), and can be changed
+  while it runs like the first ones.
 - **Ledger and resume.** Every control ID is written to `<state-dir>/ledger` as soon as it gets a process ID.
   Running the same command again skips everything in the ledger, so a stop, a crash or a second pass never repeats
   work. Controls that could not be triggered are listed with the reason in `<state-dir>/failed` and are retried on
@@ -199,16 +206,31 @@ final pass (`createTimestamp:>T-6h`).
 `cloudwatch:GetMetricStatistics`). CloudWatch lags about a minute, and `runControl` only queues work, so the database
 can keep loading after you cut workers: keep `--hold` above the metric delay.
 
-A typical CMDB run (no quote characters, so it survives copy and paste; the `\ ` keeps the filter one argument):
+`load-elasticache-memory.sh` does the same for the cache: it prints the average `DatabaseMemoryUsagePercentage` of
+an ElastiCache (Valkey/Redis) node. `CACHE_CLUSTER` must be the **node** id (`<replication-group>-001`), not the
+replication group name. Watch this one on a large run: every control that is re-run adds entries to the cache, and
+a sweep of hundreds of thousands of controls can take a cache that normally sits low to its memory limit.
+
+Cache memory is a **slow** signal. It rises while controls run and falls only as cache entries expire, which takes
+hours, not minutes. So when it reaches its high threshold the run will usually cut down to a pause and stay paused
+until the cache has drained below the low threshold; that is the script protecting the cache, not a hang
+(`[GOV]` lines keep showing the reading). To spend less time paused, start with fewer workers so the cache fills
+more slowly, and keep the low threshold not far below the high one.
+
+A typical CMDB run with both signals (no quote characters, so it survives copy and paste; the `\ ` keeps the filter
+one argument):
 
 ```shell
-export AWS_REGION=<region> DB_INSTANCE=<db-instance-id>
+export AWS_REGION=<region> DB_INSTANCE=<db-instance-id> CACHE_CLUSTER=<cache-node-id>
 NODE_NO_WARNINGS=1 nohup ./run-controls-fast.sh --dry-run false --insecure --state-dir ./state-cmdb \
   --filter controlCategoryId:tmod:@turbot/turbot#/control/categories/cmdb\ controlCategoryLevel:self\ state:active\ createTimestamp:\<=T-6h \
   --providers aws,gcp,azure,turbot --workers 6 --start-workers 3 --batch-size 30 --sleep-time 10 \
   --load-cmd ./load-rds-cpu.sh --load-high <percent> --load-low <percent> \
+  --load-cmd ./load-elasticache-memory.sh --load-high <percent> --load-low <percent> \
   > run-controls-cmdb.log 2>&1 < /dev/null &
 ```
+
+Run each load script once on its own first: it must print one number.
 
 ### Replacing a run of `run-controls.sh` without repeating work
 
@@ -231,9 +253,11 @@ First time on a workspace: try `--max-controls 50` with a fresh `--state-dir`.
   current limit and the average rate; `[GOV]` shows each load reading and every worker change.
 - **Time series:** `<state-dir>/metrics.csv` gets a row every `--metrics-interval` seconds (default 30) with
   `epoch,time_utc,pid,load,workers_target,workers_ceiling,workers_limit,in_flight,ledger,failed,rate_per_min`.
-  A row with an empty `load` means the load command failed on that reading.
+  A row with an empty `load` means the load command failed on that reading. With more than one load signal there
+  is one more column per extra signal at the end (`load_2`, ...), and `[GOV]` lines show them as `load2=...`. Use a
+  new `--state-dir` when you change the number of signals, so the columns of `metrics.csv` stay the same.
 - **Summary:** `./run-controls-fast.sh --report <state-dir>` prints the measured window, controls done, average and
-  peak rate, min/avg/max load reading, minutes spent at each worker count, and how many times the worker count
+  peak rate, min/avg/max of every load reading, minutes spent at each worker count, and how many times the worker count
   went up, down and reversed direction.
 
 **Is the script making the database go up and down?** Put the database's own metrics next to the run's timeline.
@@ -247,7 +271,8 @@ aws cloudwatch get-metric-statistics --namespace AWS/RDS --metric-name CPUUtiliz
 ```
 
 Also look at `DBLoad` (Performance Insights) against the instance's vCPU count, `DatabaseConnections`, read/write
-latency and `DiskQueueDepth`. What to look for:
+latency and `DiskQueueDepth`, and at the cache: `DatabaseMemoryUsagePercentage`, `Evictions` and
+`EngineCPUUtilization` in `AWS/ElastiCache` for the cache node. What to look for:
 
 - CPU rising a few minutes after `workers_limit` goes up, and falling after it goes down, means the workers are
   what moves the database. Lower `--workers`, or raise `--load-low` only if you accept running that hot.
@@ -264,9 +289,10 @@ latency and `DiskQueueDepth`. What to look for:
 or AWS access (it needs bash, python3, jq, awk and pgrep; it takes a few minutes). It covers: every control
 submitted exactly once, a second pass doing nothing, `--max-controls`, ledger seeding, failed controls and
 `--terminate-running`, controls that no longer exist inside a batch, changing workers live, the load governor (ramp,
-cut, pause, resume, bad readings), providers (spread over the providers, a finished provider handing its workers
+cut, pause, resume, bad readings), two load signals (either one cuts, both must be low to add, an unreadable one,
+thresholds changed live, the extra metrics column), providers (spread over the providers, a finished provider handing its workers
 over, coverage gaps, stop and resume, `kill -9`, a failing stream, the governor), SIGTERM and resume, `kill -9`
 leaving nothing running, a dead ID stream, the copy/paste guard and the metrics report. The stub imitates what the
 real server was observed to do with a batch that hits a missing or already-running control.
-It does **not** cover the real Turbot API, CloudWatch or real database load: run a `--max-controls` smoke test on a
+It does **not** cover the real Turbot API, CloudWatch, or real database and cache load: run a `--max-controls` smoke test on a
 real workspace before a large run.
