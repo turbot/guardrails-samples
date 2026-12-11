@@ -237,7 +237,7 @@ What it adds:
 - **Providers.** `--providers aws,gcp,azure,turbot` gives every provider its own stream of controls. Batches are taken
   from the streams in turn, so concurrent workers are on different providers, and when a provider runs out its
   workers move on to the providers that still have work (the load governor still caps the total). `--workers`
-  defaults to 3 with `--providers`. The counts per provider are printed at the start, with a warning when the
+  defaults to 3 with `--providers` (8 with `--db-instance` or `--cache-cluster`). The counts per provider are printed at the start, with a warning when the
   providers do not add up to everything `--filter` matches (for example another provider): check them with
   `--dry-run` (only counts are shown) before a long run. `--max-controls` then applies per provider.
 - **Controls that no longer exist.** When a batch contains a control that was deleted, the server answers with an
@@ -270,8 +270,9 @@ a sweep of hundreds of thousands of controls can take a cache that normally sits
 Cache memory is a **slow** signal. It rises while controls run and falls only as cache entries expire, which takes
 hours, not minutes. So when it reaches its high threshold the run will usually cut down to a pause and stay paused
 until the cache has drained below the low threshold; that is the script protecting the cache, not a hang
-(`[GOV]` lines keep showing the reading). To spend less time paused, start with fewer workers so the cache fills
-more slowly, and keep the low threshold not far below the high one.
+(`[GOV]` lines keep showing the reading). With the default thresholds of 80 / 60 that means waiting for the cache to
+fall from 80 to below 60. To spend less time paused, raise `--cache-memory-low` (or `load_low_2` while it runs)
+closer to the high threshold, and use fewer workers so the cache fills more slowly.
 
 A typical CMDB run with both signals (no quote characters, so it survives copy and paste; the `\ ` keeps the filter
 one argument):

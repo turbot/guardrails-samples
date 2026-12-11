@@ -10,7 +10,7 @@
 # Run a --max-controls smoke test on a real workspace before a big run.
 
 HERE=$(cd "$(dirname "$0")" && pwd)
-SCRIPT="${SCRIPT_UNDER_TEST:-${HERE}/../run-controls-fast.sh}"   # SCRIPT_UNDER_TEST: test another copy of the script
+SCRIPT="${SCRIPT_UNDER_TEST:-${HERE}/../run-controls-fast.sh}"   # SCRIPT_UNDER_TEST: test another copy of the script (the built-in signal tests need the load-*.sh scripts next to it)
 export PATH="${HERE}/stub:${PATH}"
 export NODE_NO_WARNINGS=1
 
