@@ -180,20 +180,40 @@ you also pass `--dry-run false` and `--state-dir`.
 Everything else has a default: 1 worker (3 with `--providers`), 20 controls per batch, 10 seconds of rest per worker
 after each batch.
 
-**The script does not scale itself unless you give it a load signal.** Without `--load-cmd` it runs at the fixed
-rate set by `--workers`, `--batch-size` and `--sleep-time`, whatever the database and the cache are doing. To let it
-speed up and back off on its own, add at least one `--load-cmd` with `--load-high` and `--load-low` (see below);
-`--workers` is then the most it may use, and it starts from `--start-workers`.
+**Let it scale itself (AWS).** Without a load signal the script runs at that fixed rate, whatever the database and
+the cache are doing, and says so in a `[WARN]` line at the start. If the host can read CloudWatch for the
+workspace's database and cache, name them and the script does the rest:
+
+```shell
+export AWS_REGION=<region>
+./run-controls-fast.sh --profile <profile> --filter state:error --dry-run false --state-dir ./state-errors \
+  --db-instance <db-instance-id> --cache-cluster <cache-node-id>
+```
+
+| Input | What it is | Default |
+| --- | --- | --- |
+| `--db-instance` | RDS DB instance id (for Aurora the writer instance); scales on its CPU | off |
+| `--db-cpu-high` / `--db-cpu-low` | CPU percent at which workers are halved / below which one is added | 80 / 60 |
+| `--cache-cluster` | ElastiCache **node** id, e.g. `<replication-group>-001`; scales on its memory use | off |
+| `--cache-memory-high` / `--cache-memory-low` | the same for cache memory percent | 80 / 60 |
+
+With either of them the script starts on 2 workers and goes up to 8 by itself (`--start-workers`, `--workers`),
+halving the workers when a signal reaches its high and adding one when all are below their low. It reads each
+signal once before it runs anything, and stops with the reason if an id, the region or the permission
+(`cloudwatch:GetMetricStatistics`) is wrong. Both flags are optional, and you can give one without the other; a
+workspace whose database you cannot see (for example SaaS) runs at the fixed rate, so keep `--workers` low there.
+For a signal of your own, use `--load-cmd` (below).
 
 What it adds:
 
 - **Independent workers.** A free worker takes the next batch at once. `--sleep-time` is a rest each worker takes
   after its own batch.
 - **Live worker control.** `--workers` is a ceiling you can change while it runs: `echo 4 > <state-dir>/workers`.
-- **Load-based backoff.** With `--load-cmd` (any command whose last output line is a number, e.g. DB CPU %) it halves
+- **Load-based backoff.** `--db-instance` and `--cache-cluster` (see Quick start) are the built-in signals. With
+  `--load-cmd` (any command whose last output line is a number, e.g. DB CPU %) it halves
   the active workers (down to 0 = paused) when the number is `>= --load-high`, and adds one worker at a time after
   3 samples `< --load-low`. It waits `--hold` seconds after a cut before cutting again, and never adds workers on a
-  failed reading. There are **no default thresholds**: choose them from your own baseline. The thresholds can be
+  failed reading. `--load-cmd` has **no default thresholds**: choose them from your own baseline. The thresholds can be
   changed while it runs, like the workers: `echo 90 > <state-dir>/load_high`, `echo 80 > <state-dir>/load_low`
   (a missing, non numeric or inconsistent file means the `--load-high` / `--load-low` values apply).
 - **More than one load signal.** Re-running controls loads more than the database: the workspace cache
@@ -201,6 +221,7 @@ What it adds:
   thresholds belong to the first command, the second ones to the second, and so on. Workers are halved when **any**
   signal is at or above its high, and one is added only when **all** signals are below their low. An unreadable
   signal never lets workers be added, and a signal that is high still cuts when another one is unreadable. The
+  signals are numbered in this order: `--db-instance`, `--cache-cluster`, then every `--load-cmd`. The
   thresholds of signal 2 are in `<state-dir>/load_high_2` and `load_low_2` (signal 3: `_3`), and can be changed
   while it runs like the first ones.
 - **Ledger and resume.** Every control ID is written to `<state-dir>/ledger` as soon as it gets a process ID.
@@ -256,16 +277,19 @@ A typical CMDB run with both signals (no quote characters, so it survives copy a
 one argument):
 
 ```shell
-export AWS_REGION=<region> DB_INSTANCE=<db-instance-id> CACHE_CLUSTER=<cache-node-id>
+export AWS_REGION=<region>
 NODE_NO_WARNINGS=1 nohup ./run-controls-fast.sh --dry-run false --insecure --state-dir ./state-cmdb \
   --filter controlCategoryId:tmod:@turbot/turbot#/control/categories/cmdb\ controlCategoryLevel:self\ state:active\ createTimestamp:\<=T-6h \
-  --providers aws,gcp,azure,turbot --workers 6 --start-workers 3 --batch-size 30 --sleep-time 10 \
-  --load-cmd ./load-rds-cpu.sh --load-high <percent> --load-low <percent> \
-  --load-cmd ./load-elasticache-memory.sh --load-high <percent> --load-low <percent> \
+  --providers aws,gcp,azure,turbot --batch-size 30 --sleep-time 10 \
+  --db-instance <db-instance-id> --cache-cluster <cache-node-id> \
   > run-controls-cmdb.log 2>&1 < /dev/null &
 ```
 
-Run each load script once on its own first: it must print one number.
+`--db-instance` and `--cache-cluster` are short for the two load scripts with thresholds of 80 / 60. The long form,
+for other thresholds per signal or another command, is
+`--load-cmd ./load-rds-cpu.sh --load-high <percent> --load-low <percent>` with `DB_INSTANCE` exported (and the same
+with `./load-elasticache-memory.sh` and `CACHE_CLUSTER`); run a load script once on its own first, it must print one
+number.
 
 ### Replacing a run of `run-controls.sh` without repeating work
 
@@ -322,12 +346,13 @@ latency and `DiskQueueDepth`, and at the cache: `DatabaseMemoryUsagePercentage`,
 
 ### Tests
 
-`./tests/run-tests.sh` runs the script against a stub `turbot` CLI (`tests/stub/turbot`), so it needs no workspace
-or AWS access (it needs bash, python3, jq, awk and pgrep; it takes a few minutes). It covers: every control
+`./tests/run-tests.sh` runs the script against a stub `turbot` CLI and a stub `aws` CLI (`tests/stub/`), so it needs
+no workspace or AWS access (it needs bash, python3, jq, awk and pgrep; it takes a few minutes). It covers: every control
 submitted exactly once, a second pass doing nothing, `--max-controls`, ledger seeding, failed controls and
 `--terminate-running`, controls that no longer exist inside a batch, changing workers live, the load governor (ramp,
 cut, pause, resume, bad readings), two load signals (either one cuts, both must be low to add, an unreadable one,
-thresholds changed live, the extra metrics column), providers (spread over the providers, a finished provider handing its workers
+thresholds changed live, the extra metrics column), the built-in `--db-instance` / `--cache-cluster` signals (default
+and custom thresholds, scaling up to 8 workers, a wrong id stopping before anything runs), providers (spread over the providers, a finished provider handing its workers
 over, coverage gaps, stop and resume, `kill -9`, a failing stream, the governor), SIGTERM and resume, `kill -9`
 leaving nothing running, a dead ID stream, the copy/paste guard and the metrics report. The stub imitates what the
 real server was observed to do with a batch that hits a missing or already-running control.

@@ -11,6 +11,8 @@
 #         workers when it is >= --load-high (down to 0 = paused) and adds one worker at a time once it has
 #         stayed below --load-low for a while. --load-cmd/--load-high/--load-low can be repeated for more
 #         signals (e.g. DB CPU and cache memory): any signal that is high cuts, all must be low to add.
+#       - the short way: --db-instance <id> and/or --cache-cluster <id> turn on the RDS CPU and ElastiCache
+#         memory signals (load-rds-cpu.sh, load-elasticache-memory.sh) with thresholds of 80 / 60.
 #   * A ledger (<state-dir>/ledger) records every control ID the moment it gets a process ID. A restart,
 #     a kill, or a second pass skips anything in the ledger. The ledger can be seeded from the log of an
 #     older run (--seed-ledger-from-log), so the old script can be replaced without repeating work.
@@ -34,7 +36,8 @@ function displayHelp {
     echo "Optional arguments"
     echo "  --profile: Turbot CLI profile"
     echo "  --dry-run: list the controls instead of running them (true); pass false to run"
-    echo "  --workers: maximum number of concurrent batches (1, or 3 with --providers). Editable while running: <state-dir>/workers"
+    echo "  --workers: maximum number of concurrent batches (1, or 3 with --providers; 8 when a load signal is on, which"
+    echo "             then decides how many of them are used). Editable while running: <state-dir>/workers"
     echo "  --providers: comma separated cloud providers (e.g. aws,gcp,azure,turbot). Each provider is its own stream of"
     echo "               controls; batches are taken from the streams in turn, so the workers are spread over the"
     echo "               providers, and when a provider is finished its workers move on to the others. --filter is"
@@ -49,14 +52,23 @@ function displayHelp {
     echo "  --max-controls: stop after submitting this many NEW controls (smoke test)"
     echo "  --insecure: disable SSL certificate verification"
     echo "  --terminate-running: terminate and re-run controls that already have a running process"
-    echo "Load-based throttling (all three are needed together)"
+    echo "Automatic scaling on AWS (needs the AWS CLI and cloudwatch:GetMetricStatistics; AWS_REGION as for the AWS CLI)"
+    echo "  --db-instance: RDS DB instance id (for Aurora the WRITER instance). Scales on its CPU (load-rds-cpu.sh)"
+    echo "  --db-cpu-high / --db-cpu-low: thresholds in percent for --db-instance (80 / 60)"
+    echo "  --cache-cluster: ElastiCache NODE id (e.g. <replication-group>-001). Scales on its memory use"
+    echo "                   (load-elasticache-memory.sh)"
+    echo "  --cache-memory-high / --cache-memory-low: thresholds in percent for --cache-cluster (80 / 60)"
+    echo "  With either of them the script starts on --start-workers (2) and goes up to --workers (8) by itself, halving"
+    echo "  the workers when a signal is at or above its high and adding one when all are below their low."
+    echo "  Without any load signal the script runs at a FIXED rate and does not react to the database or the cache."
+    echo "Load-based throttling with your own signal (all three are needed together)"
     echo "  --load-cmd: command that prints one number (e.g. DB CPU %) as its last output line"
     echo "  --load-high: at or above this the active workers are halved (and 0 = paused)"
     echo "  --load-low: below this for 3 samples in a row one worker is added back"
     echo "  Repeat the three flags for more signals (e.g. DB CPU and cache memory): the first --load-high and --load-low"
     echo "  belong to the first --load-cmd, the second ones to the second, and so on. Workers are halved when ANY"
     echo "  signal is at or above its high, and added only when ALL signals are below their low."
-    echo "  --start-workers: workers allowed at first, at least 1 (1)"
+    echo "  --start-workers: workers allowed at first, at least 1 (1; 2 with --db-instance or --cache-cluster)"
     echo "  --load-interval: seconds between samples (60)"
     echo "  --hold: seconds to wait after a change before changing again (180)"
     echo "Monitoring"
@@ -1183,6 +1195,17 @@ function main {
     LOAD_CMDS=()
     LOAD_HIGHS=()
     LOAD_LOWS=()
+    LOAD_NAMES=()
+    DB_INSTANCE_ID=""
+    DB_CPU_HIGH=80
+    DB_CPU_LOW=60
+    CACHE_CLUSTER_ID=""
+    CACHE_MEMORY_HIGH=80
+    CACHE_MEMORY_LOW=60
+    DB_THRESHOLD_SET=false
+    CACHE_THRESHOLD_SET=false
+    START_WORKERS_SET=false
+    MANAGED_SIGNALS=0
     START_WORKERS=1
     LOAD_INTERVAL=60
     HOLD_SECONDS=180
@@ -1215,7 +1238,13 @@ function main {
             --load-cmd)          requireValue "$1" "$2"; LOAD_CMDS+=("$2"); shift 2 ;;
             --load-high)         requireValue "$1" "$2"; requireNumber "$1" "$2"; LOAD_HIGHS+=("$2"); shift 2 ;;
             --load-low)          requireValue "$1" "$2"; requireNumber "$1" "$2"; LOAD_LOWS+=("$2"); shift 2 ;;
-            --start-workers)     requireValue "$1" "$2"; requireInt "$1" "$2" 1; START_WORKERS=$2; shift 2 ;;
+            --start-workers)     requireValue "$1" "$2"; requireInt "$1" "$2" 1; START_WORKERS=$2; START_WORKERS_SET=true; shift 2 ;;
+            --db-instance)       requireValue "$1" "$2"; DB_INSTANCE_ID=$2; shift 2 ;;
+            --db-cpu-high)       requireValue "$1" "$2"; requireNumber "$1" "$2"; DB_CPU_HIGH=$2; DB_THRESHOLD_SET=true; shift 2 ;;
+            --db-cpu-low)        requireValue "$1" "$2"; requireNumber "$1" "$2"; DB_CPU_LOW=$2; DB_THRESHOLD_SET=true; shift 2 ;;
+            --cache-cluster)     requireValue "$1" "$2"; CACHE_CLUSTER_ID=$2; shift 2 ;;
+            --cache-memory-high) requireValue "$1" "$2"; requireNumber "$1" "$2"; CACHE_MEMORY_HIGH=$2; CACHE_THRESHOLD_SET=true; shift 2 ;;
+            --cache-memory-low)  requireValue "$1" "$2"; requireNumber "$1" "$2"; CACHE_MEMORY_LOW=$2; CACHE_THRESHOLD_SET=true; shift 2 ;;
             --load-interval)     requireValue "$1" "$2"; requireInt "$1" "$2" 1; LOAD_INTERVAL=$2; shift 2 ;;
             --hold)              requireValue "$1" "$2"; requireInt "$1" "$2" 0; HOLD_SECONDS=$2; shift 2 ;;
             --seed-ledger-from-log) requireValue "$1" "$2"; SEED_LOG=$2; shift 2 ;;
@@ -1276,6 +1305,50 @@ function main {
         exit 2
     fi
 
+    # --db-instance and --cache-cluster are the built-in signals. They come first (DB, then cache), ahead of any
+    # --load-cmd, and are ordinary signals from there on: same files, same rules.
+    if [[ ${DB_THRESHOLD_SET} == true ]] && [[ -z ${DB_INSTANCE_ID} ]]
+    then
+        echo '[ERROR] --db-cpu-high / --db-cpu-low need --db-instance' >&2
+        exit 2
+    fi
+    if [[ ${CACHE_THRESHOLD_SET} == true ]] && [[ -z ${CACHE_CLUSTER_ID} ]]
+    then
+        echo '[ERROR] --cache-memory-high / --cache-memory-low need --cache-cluster' >&2
+        exit 2
+    fi
+    local ID
+    for ID in "${DB_INSTANCE_ID}" "${CACHE_CLUSTER_ID}"
+    do
+        if [[ -n ${ID} ]] && ! [[ ${ID} =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]]
+        then
+            echo "[ERROR] --db-instance / --cache-cluster take an id made of letters, digits and hyphens, got: ${ID}" >&2
+            exit 2
+        fi
+    done
+    local SCRIPT_DIR CUSTOM
+    SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+    for (( CUSTOM=0; CUSTOM<${#LOAD_CMDS[@]}; CUSTOM++ ))
+    do
+        LOAD_NAMES+=("--load-cmd ${LOAD_CMDS[${CUSTOM}]}")
+    done
+    if [[ -n ${CACHE_CLUSTER_ID} ]]
+    then
+        LOAD_CMDS=("CACHE_CLUSTER=${CACHE_CLUSTER_ID} $(printf '%q' "${SCRIPT_DIR}/load-elasticache-memory.sh")" "${LOAD_CMDS[@]}")
+        LOAD_HIGHS=("${CACHE_MEMORY_HIGH}" "${LOAD_HIGHS[@]}")
+        LOAD_LOWS=("${CACHE_MEMORY_LOW}" "${LOAD_LOWS[@]}")
+        LOAD_NAMES=("ElastiCache memory % of ${CACHE_CLUSTER_ID}" "${LOAD_NAMES[@]}")
+        MANAGED_SIGNALS=$((MANAGED_SIGNALS + 1))
+    fi
+    if [[ -n ${DB_INSTANCE_ID} ]]
+    then
+        LOAD_CMDS=("DB_INSTANCE=${DB_INSTANCE_ID} $(printf '%q' "${SCRIPT_DIR}/load-rds-cpu.sh")" "${LOAD_CMDS[@]}")
+        LOAD_HIGHS=("${DB_CPU_HIGH}" "${LOAD_HIGHS[@]}")
+        LOAD_LOWS=("${DB_CPU_LOW}" "${LOAD_LOWS[@]}")
+        LOAD_NAMES=("RDS CPU % of ${DB_INSTANCE_ID}" "${LOAD_NAMES[@]}")
+        MANAGED_SIGNALS=$((MANAGED_SIGNALS + 1))
+    fi
+
     local S
     for (( S=0; S<${#LOAD_CMDS[@]}; S++ ))
     do
@@ -1320,6 +1393,13 @@ function main {
         fi
     fi
 
+    # With a built-in signal the script scales itself: a higher ceiling, and the governor decides how much of it is used
+    if (( MANAGED_SIGNALS > 0 ))
+    then
+        if [[ ${WORKERS_SET} == false ]]; then WORKERS=8; fi
+        if [[ ${START_WORKERS_SET} == false ]]; then START_WORKERS=2; fi
+    fi
+
     if [[ -z ${FETCH_SIZE} ]]
     then
         FETCH_SIZE=$((BATCH_SIZE * WORKERS))
@@ -1341,6 +1421,31 @@ function main {
             exit
         fi
     done
+
+    # The built-in signals are read once before anything is run: a wrong id, region or missing permission stops
+    # here with the reason, not later as a run that never scales up.
+    if [[ ${DRY_RUN} == false ]] && (( MANAGED_SIGNALS > 0 ))
+    then
+        if ! command -v aws &> /dev/null
+        then
+            echo '[ERROR] --db-instance / --cache-cluster need the AWS CLI (aws) on this host' >&2
+            exit 2
+        fi
+        local CHECK_OUT CHECK_VALUE
+        for (( S=0; S<MANAGED_SIGNALS; S++ ))
+        do
+            CHECK_OUT=$(bash -c "${LOAD_CMDS[${S}]}" 2>&1 < /dev/null)
+            CHECK_VALUE=$(echo "${CHECK_OUT}" | tail -n 1)
+            CHECK_VALUE=${CHECK_VALUE//[[:space:]]/}
+            if ! [[ ${CHECK_VALUE} =~ ^[0-9]+(\.[0-9]+)?$ ]]
+            then
+                echo "[ERROR] Cannot read ${LOAD_NAMES[${S}]}: ${CHECK_OUT:0:300}" >&2
+                echo '[ERROR] Check the id (for the cache: the node id, e.g. <replication-group>-001), AWS_REGION, and that this host may call cloudwatch:GetMetricStatistics. Nothing was run.' >&2
+                exit 2
+            fi
+            echo "[INFO] ${LOAD_NAMES[${S}]}: ${CHECK_VALUE} now"
+        done
+    fi
 
     PROFILE_ARGS=()
     if [[ -n ${PROFILE} ]]
@@ -1458,8 +1563,14 @@ function main {
         echo "[INFO] Providers: ${PROVIDER_LIST}"
     fi
     echo "[INFO] Change the worker ceiling while running with:  echo <n> > ${STATE_DIR}/workers"
+    if [[ -z ${LOAD_CMD} ]]
+    then
+        echo "[WARN] No load signal: running at a FIXED rate (--workers ${WORKERS}) that does not react to the database or the cache."
+        echo "[WARN] On AWS add --db-instance <id> and/or --cache-cluster <node-id> and the script scales itself (see --help)."
+    fi
     if [[ -n ${LOAD_CMD} ]]
     then
+        echo "[INFO] Load signal 1: ${LOAD_NAMES[0]}"
         echo "[INFO] Load throttling on: halve workers at >= ${LOAD_HIGH}, add one below ${LOAD_LOW} (3 samples), sample every ${LOAD_INTERVAL}s, hold ${HOLD_SECONDS}s after a change"
         writeAtomic "${STATE_DIR}/load_high" "${LOAD_HIGH}"
         writeAtomic "${STATE_DIR}/load_low" "${LOAD_LOW}"
@@ -1467,6 +1578,7 @@ function main {
         rm -f "${STATE_DIR}"/load_high_[0-9]* "${STATE_DIR}"/load_low_[0-9]*
         for (( S=2; S<=${#LOAD_CMDS[@]}; S++ ))
         do
+            echo "[INFO] Load signal ${S}: ${LOAD_NAMES[$((S - 1))]}"
             echo "[INFO] Load signal ${S}: halve workers at >= ${LOAD_HIGHS[$((S - 1))]}, below ${LOAD_LOWS[$((S - 1))]} counts as low (files load_high_${S} and load_low_${S})"
             writeAtomic "${STATE_DIR}/load_high_${S}" "${LOAD_HIGHS[$((S - 1))]}"
             writeAtomic "${STATE_DIR}/load_low_${S}" "${LOAD_LOWS[$((S - 1))]}"

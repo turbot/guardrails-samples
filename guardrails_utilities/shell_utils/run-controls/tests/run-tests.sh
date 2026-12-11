@@ -582,6 +582,96 @@ function t_two_signals_thresholds_and_arguments {
     [[ -d "${ST}x" ]] && bad "arguments: no state dir is created for a rejected command" "exists" || ok "arguments: no state dir is created for a rejected command"
 }
 
+# Built-in signals: --db-instance and --cache-cluster run the real load-rds-cpu.sh and load-elasticache-memory.sh
+# against the stub aws (tests/stub/aws): $STUB_DIR/load is the RDS CPU, $STUB_DIR/load2 the cache memory.
+function builtin_run {  # extra args...
+    /bin/bash "${SCRIPT}" --filter 'state:active' --dry-run false --state-dir "${ST}" --batch-size 5 \
+        --sleep-time 0 --fetch-sleep 0 --load-interval 1 --hold 1 --metrics-interval 1 "$@" > "${STUB_DIR}/out.log" 2>&1 &
+    PID=$!
+}
+
+function t_builtin_signals_scale_by_themselves {
+    newcase bi 100000
+    echo 50 > "${STUB_DIR}/load"; echo ok > "${STUB_DIR}/mode"; echo 30 > "${STUB_DIR}/load2"; echo ok > "${STUB_DIR}/mode2"
+    builtin_run --db-instance db-1 --cache-cluster cache-001
+    sleep 22
+    local T1; T1=$(now)
+    echo 85 > "${STUB_DIR}/load2"; sleep 12          # cache memory above its default high of 80
+    local T2; T2=$(now)
+    kill -TERM ${PID}; wait ${PID}
+    sleep 1
+    has "built-in: the current readings are shown before the run" "${STUB_DIR}/out.log" "RDS CPU % of db-1: 50 now"
+    has "built-in: signal 1 is the database" "${STUB_DIR}/out.log" "Load signal 1: RDS CPU % of db-1"
+    has "built-in: signal 2 is the cache" "${STUB_DIR}/out.log" "Load signal 2: ElastiCache memory % of cache-001"
+    has "built-in: default thresholds are 80 / 60 for both" "${STUB_DIR}/out.log" "\[GOV\] load=50 \(high 80, low 60\) load2=30 \(high 80, low 60\) workers"
+    has "built-in: starts on 2 workers" "${STUB_DIR}/out.log" "workers 0 -> 2"
+    eq "built-in: the worker ceiling defaults to 8" "$(cat "${ST}/workers")" "8"
+    local PEAK; PEAK=$(maxconc 0 "${T1}")
+    if (( PEAK >= 5 )); then ok "built-in: scales up by itself past the old default (peak ${PEAK})"; else bad "built-in: no scale-up" "peak ${PEAK}"; fi
+    has "built-in: cache memory at 85 cuts workers" "${STUB_DIR}/out.log" "load2=85 \(high 80, low 60\) workers [0-9] -> [0-9]"
+    has "built-in: and cuts down to a pause" "${STUB_DIR}/out.log" "load2=85 \(high 80, low 60\) workers 1 -> 0"
+    hasnt "built-in: no fixed-rate warning when a signal is on" "${STUB_DIR}/out.log" "No load signal"
+    has "built-in: the database id reaches CloudWatch" "${STUB_DIR}/aws.log" "AWS/RDS .*Name=DBInstanceIdentifier,Value=db-1"
+    has "built-in: the cache id reaches CloudWatch" "${STUB_DIR}/aws.log" "AWS/ElastiCache .*Name=CacheClusterId,Value=cache-001"
+    eq "built-in: nothing left running" "$(leftover)" "0"
+}
+
+function t_builtin_signals_options {
+    # thresholds are configurable, and --workers / --start-workers still win
+    newcase biB 100000
+    echo 50 > "${STUB_DIR}/load"; echo ok > "${STUB_DIR}/mode"; echo 30 > "${STUB_DIR}/load2"; echo ok > "${STUB_DIR}/mode2"
+    builtin_run --db-instance db-1 --db-cpu-high 70 --db-cpu-low 55 --cache-cluster cache-001 --cache-memory-high 75 --cache-memory-low 40 --workers 3 --start-workers 1
+    sleep 5
+    kill -TERM ${PID}; wait ${PID}
+    has "built-in: thresholds can be set" "${STUB_DIR}/out.log" "\[GOV\] load=50 \(high 70, low 55\) load2=30 \(high 75, low 40\) workers"
+    eq "built-in: --workers is respected" "$(cat "${ST}/workers")" "3"
+    has "built-in: --start-workers is respected" "${STUB_DIR}/out.log" "workers 0 -> 1"
+    # one built-in signal only (the cache), plus a custom --load-cmd as a further signal
+    newcase biC 100000
+    echo 30 > "${STUB_DIR}/load2"; echo ok > "${STUB_DIR}/mode2"; echo 10 > "${STUB_DIR}/load3"; echo ok > "${STUB_DIR}/mode3"
+    builtin_run --cache-cluster cache-001 --load-cmd "${LOADCMD} 3" --load-high 50 --load-low 20
+    sleep 5
+    kill -TERM ${PID}; wait ${PID}
+    has "built-in: cache alone is signal 1, a --load-cmd follows as signal 2" "${STUB_DIR}/out.log" "\[GOV\] load=30 \(high 80, low 60\) load2=10 \(high 50, low 20\) workers"
+    has "built-in: the custom signal is named by its command" "${STUB_DIR}/out.log" "Load signal 2: --load-cmd "
+    # no signal at all: says plainly that the rate is fixed
+    newcase biD 20
+    fast --workers 2 --batch-size 10 --sleep-time 0 --fetch-sleep 0 > "${STUB_DIR}/out.log" 2>&1
+    has "no signal: warns that the rate is fixed" "${STUB_DIR}/out.log" "WARN. No load signal: running at a FIXED rate"
+    eq "no signal: still runs everything" "$(lines "${STUB_DIR}/ids.log")" "20"
+}
+
+function t_builtin_signals_refuse_bad_input {
+    # a wrong id, or a failing AWS call, stops before anything is run
+    newcase biE 50
+    echo 50 > "${STUB_DIR}/load"; echo ok > "${STUB_DIR}/mode"; echo 30 > "${STUB_DIR}/load2"; echo ok > "${STUB_DIR}/mode2"
+    fast --db-instance not-my-db --cache-cluster cache-001 > "${STUB_DIR}/out.log" 2>&1
+    eq "built-in: wrong database id, exit code 2" "$?" "2"
+    has "built-in: wrong database id is explained" "${STUB_DIR}/out.log" "Cannot read RDS CPU % of not-my-db"
+    eq "built-in: wrong database id, nothing submitted" "$(lines "${STUB_DIR}/ids.log")" "0"
+    fast --db-instance db-1 --cache-cluster cache > "${STUB_DIR}/out.log" 2>&1
+    eq "built-in: replication group name as cache id, exit code 2" "$?" "2"
+    has "built-in: wrong cache id is explained" "${STUB_DIR}/out.log" "Cannot read ElastiCache memory % of cache: .*node id"
+    echo fail > "${STUB_DIR}/mode"
+    fast --db-instance db-1 > "${STUB_DIR}/out.log" 2>&1
+    eq "built-in: AWS call refused, exit code 2" "$?" "2"
+    has "built-in: the AWS error is shown" "${STUB_DIR}/out.log" "AccessDenied"
+    eq "built-in: nothing was submitted by any of them" "$(lines "${STUB_DIR}/ids.log")" "0"
+    echo ok > "${STUB_DIR}/mode"
+    # arguments
+    fast --db-cpu-high 70 > "${STUB_DIR}/a1.log" 2>&1
+    eq "arguments: --db-cpu-high without --db-instance rejected" "$?" "2"
+    fast --cache-memory-low 70 > "${STUB_DIR}/a2.log" 2>&1
+    eq "arguments: --cache-memory-low without --cache-cluster rejected" "$?" "2"
+    fast --db-instance 'db-1; touch x' > "${STUB_DIR}/a3.log" 2>&1
+    eq "arguments: an id with other characters rejected" "$?" "2"
+    fast --db-instance db-1 --db-cpu-high 50 --db-cpu-low 60 > "${STUB_DIR}/a4.log" 2>&1
+    eq "arguments: --db-cpu-low above --db-cpu-high rejected" "$?" "2"
+    # a dry run needs no AWS access
+    /bin/bash "${SCRIPT}" --filter 'state:active' --db-instance not-my-db > "${STUB_DIR}/dry.log" 2>&1
+    eq "built-in: a dry run does not call AWS" "$? $(grep -c 'Control [0-9]* of 50' "${STUB_DIR}/dry.log")" "0 50"
+}
+
 # ---- runner -----------------------------------------------------------------------------------------------
 
 cat > "${WORK}/loadcmd.sh" <<'EOF'
