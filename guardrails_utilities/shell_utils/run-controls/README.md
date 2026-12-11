@@ -150,6 +150,41 @@ Changing the back off time to 20 seconds.
 For very large sweeps (hundreds of thousands of controls) where `run-controls.sh` is too slow to wait for and
 the workspace database must not be overloaded.
 
+### Quick start
+
+You need the `turbot` CLI with credentials for the workspace, and `jq`. Only `--filter` is required; to run controls
+you also pass `--dry-run false` and `--state-dir`.
+
+| Input | When | What it is |
+| --- | --- | --- |
+| `--filter` | always | the control filter selecting what to re-run, e.g. `state:error` |
+| `--dry-run false` | to run | without it the script only lists the matching controls |
+| `--state-dir` | to run | a directory for the ledger and live settings; use a new one for each sweep |
+| `--profile` | if the default Turbot CLI profile is not the target workspace | the profile name in your Turbot credentials file |
+
+1. List what the filter matches (nothing is run):
+
+   ```shell
+   ./run-controls-fast.sh --profile <profile> --filter state:error
+   ```
+
+2. Run a small capped test:
+
+   ```shell
+   ./run-controls-fast.sh --profile <profile> --filter state:error --dry-run false --state-dir ./state-test --max-controls 50
+   ```
+
+3. Run the full sweep: the same command without `--max-controls`. Controls already done are skipped, so the same
+   command also continues a run that was stopped.
+
+Everything else has a default: 1 worker (3 with `--providers`), 20 controls per batch, 10 seconds of rest per worker
+after each batch.
+
+**The script does not scale itself unless you give it a load signal.** Without `--load-cmd` it runs at the fixed
+rate set by `--workers`, `--batch-size` and `--sleep-time`, whatever the database and the cache are doing. To let it
+speed up and back off on its own, add at least one `--load-cmd` with `--load-high` and `--load-low` (see below);
+`--workers` is then the most it may use, and it starts from `--start-workers`.
+
 What it adds:
 
 - **Independent workers.** A free worker takes the next batch at once. `--sleep-time` is a rest each worker takes
