@@ -1,0 +1,39 @@
+#!/bin/bash
+#
+# Stub `aws` for tests/run-tests.sh: only `cloudwatch get-metric-statistics`, as load-rds-cpu.sh and
+# load-elasticache-memory.sh call it. The number comes from $STUB_DIR/load (AWS/RDS) or $STUB_DIR/load2
+# (AWS/ElastiCache); $STUB_DIR/mode and mode2 set to "fail" make the call fail. An id other than
+# $STUB_DB_ID (db-1) / $STUB_CACHE_ID (cache-001) gets no datapoints, like a wrong id on the real service.
+
+echo "$*" >> "${STUB_DIR}/aws.log"
+
+NAMESPACE=""
+DIMENSIONS=""
+while (( "$#" ))
+do
+    case "$1" in
+        --namespace)  NAMESPACE=$2; shift 2 ;;
+        --dimensions) DIMENSIONS=$2; shift 2 ;;
+        *)            shift ;;
+    esac
+done
+
+case "${NAMESPACE}" in
+    AWS/RDS)         N="";  EXPECTED="Name=DBInstanceIdentifier,Value=${STUB_DB_ID:-db-1}" ;;
+    AWS/ElastiCache) N="2"; EXPECTED="Name=CacheClusterId,Value=${STUB_CACHE_ID:-cache-001}" ;;
+    *)               echo "stub aws: unexpected namespace '${NAMESPACE}'" >&2; exit 3 ;;
+esac
+
+if [[ $(cat "${STUB_DIR}/mode${N}" 2> /dev/null) == "fail" ]]
+then
+    echo "An error occurred (AccessDenied) when calling the GetMetricStatistics operation" >&2
+    exit 254
+fi
+
+if [[ ${DIMENSIONS} != "${EXPECTED}" ]]
+then
+    echo '{"Label":"x","Datapoints":[]}'
+    exit 0
+fi
+
+echo "{\"Label\":\"x\",\"Datapoints\":[{\"Timestamp\":\"2026-01-01T00:00:00+00:00\",\"Average\":$(cat "${STUB_DIR}/load${N}"),\"Unit\":\"Percent\"}]}"
