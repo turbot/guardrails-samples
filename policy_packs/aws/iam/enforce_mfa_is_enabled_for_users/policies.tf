@@ -8,6 +8,7 @@ resource "turbot_policy_setting" "aws_iam_user_approved" {
 }
 
 # AWS > IAM > User > Approved > Custom
+# Reads the IAM credential report: every MFA type counts, and a user with no console password needs no MFA
 resource "turbot_policy_setting" "aws_iam_user_approved_custom" {
   resource       = turbot_policy_pack.main.id
   type           = "tmod:@turbot/aws-iam#/policy/types/userApprovedCustom"
@@ -25,27 +26,25 @@ resource "turbot_policy_setting" "aws_iam_user_approved_custom" {
         user {
           UserName: get(path: "UserName")
         }
-        resources(filter:"resourceTypeId:'tmod:@turbot/aws-iam#/resource/types/mfaVirtual' resourceId: {{ $.account.turbot.id }} resourceTypeLevel:self") {
+        resources(filter: "resourceId:{{ $.account.turbot.id }} resourceTypeId:'tmod:@turbot/aws-iam#/resource/types/credentialReport' resourceTypeLevel:self") {
           items {
-            userName: get(path:"User.UserName")
+            credentialInfo: get(path: "credentialInfo")
           }
         }
       }
   EOT
   template       = <<-EOT
-    {%- set hasMfa = false -%}
+    {%- set report = $.resources.items[0].credentialInfo if ($.resources.items | length) else null -%}
+    {%- set info = report[$.user.UserName] if (report and $.user.UserName) else null -%}
+    {%- if not info -%}
 
-    {%- for mfa in $.resources.items -%}
+      {%- set data = {
+          "title": "MFA",
+          "result": "Skip",
+          "message": "User is not in the IAM credential report yet"
+      } -%}
 
-      {%- if mfa.userName == $.user.UserName -%}
-
-      {%- set hasMfa = true -%}
-
-      {%- endif -%}
-
-    {%- endfor -%}
-
-    {%- if hasMfa -%}
+    {%- elif info.mfa_active == "true" -%}
 
       {%- set data = {
           "title": "MFA",
@@ -53,20 +52,20 @@ resource "turbot_policy_setting" "aws_iam_user_approved_custom" {
           "message": "User has MFA enabled"
       } -%}
 
-    {%- elif not hasMfa and $.resources.items | length > 0 -%}
+    {%- elif info.password_enabled == "false" -%}
 
       {%- set data = {
           "title": "MFA",
-          "result": "Not approved",
-          "message": "User does not have MFA enabled"
+          "result": "Approved",
+          "message": "User has no console password, so MFA is not needed"
       } -%}
 
     {%- else -%}
 
       {%- set data = {
           "title": "MFA",
-          "result": "Skip",
-          "message": "No data for MFA yet"
+          "result": "Not approved",
+          "message": "User has a console password and MFA is not enabled"
       } -%}
 
     {%- endif -%}

@@ -6,6 +6,7 @@ resource "turbot_policy_setting" "aws_iam_root_approved" {
 }
 
 # AWS > IAM > Root > Approved > Custom
+# A root user with no password and no active access keys (centralized root access) cannot sign in, so it needs no MFA
 resource "turbot_policy_setting" "aws_iam_root_approved_custom" {
   resource       = turbot_policy_pack.main.id
   type           = "tmod:@turbot/aws-iam#/policy/types/rootApprovedCustom"
@@ -13,11 +14,23 @@ resource "turbot_policy_setting" "aws_iam_root_approved_custom" {
     {
       root {
         mfaActive: get(path: "mfa_active")
+        passwordEnabled: get(path: "password_enabled")
+        accessKey1Active: get(path: "access_key_1_active")
+        accessKey2Active: get(path: "access_key_2_active")
       }
     }
     EOT
   template       = <<-EOT
-    {%- if $.root.mfaActive == "true" -%}
+    {%- set r = $.root -%}
+    {%- if not r or not r.mfaActive -%}
+
+      {%- set data = {
+          "title": "MFA Enabled",
+          "result": "Skip",
+          "message": "No data for MFA yet"
+      } -%}
+
+    {%- elif r.mfaActive == "true" -%}
 
       {%- set data = {
           "title": "MFA Enabled",
@@ -25,20 +38,20 @@ resource "turbot_policy_setting" "aws_iam_root_approved_custom" {
           "message": "MFA is enabled on root account"
       } -%}
 
-    {%- elif $.root.mfaActive == "false" -%}
+    {%- elif r.passwordEnabled == "false" and r.accessKey1Active == "false" and r.accessKey2Active == "false" -%}
 
       {%- set data = {
           "title": "MFA Enabled",
-          "result": "Not approved",
-          "message": "MFA is not enabled on root account"
+          "result": "Approved",
+          "message": "Root account has no password and no active access keys, so MFA is not needed"
       } -%}
 
     {%- else -%}
 
       {%- set data = {
           "title": "MFA Enabled",
-          "result": "Skip",
-          "message": "No data for MFA yet"
+          "result": "Not approved",
+          "message": "MFA is not enabled on root account"
       } -%}
 
     {%- endif -%}

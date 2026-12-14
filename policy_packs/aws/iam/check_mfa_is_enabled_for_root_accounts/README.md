@@ -9,7 +9,7 @@ Ensuring Multi-Factor Authentication (MFA) is enabled for AWS IAM root accounts 
 
 This [policy pack](https://turbot.com/guardrails/docs/concepts/policy-packs) can help you configure the following settings for IAM root accounts:
 
-- Check and alarm if root accounts do not have MFA enabled
+- Check and alarm if root accounts do not have MFA enabled (a root user with no password and no active access keys, as with centralized root access in AWS Organizations, needs no MFA)
 
 ## Documentation
 
