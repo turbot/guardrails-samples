@@ -9,7 +9,7 @@ Enforcing Multi-Factor Authentication (MFA) for AWS IAM users is crucial for enh
 
 This [policy pack](https://turbot.com/guardrails/docs/concepts/policy-packs) can help you configure the following settings for IAM users:
 
-- Delete users that do not have MFA enabled
+- Delete users that have a console password but no MFA enabled (any MFA type counts, read from the IAM credential report; users with no console password need no MFA)
 
 ## Documentation
 
